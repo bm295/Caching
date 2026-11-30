@@ -6,6 +6,12 @@ namespace Caching.Framework.Memory;
 /// <summary>Thread-safe in-process cache client backed by <see cref="IMemoryCache" />.</summary>
 public sealed class MemoryCacheClient(IMemoryCache memoryCache) : ICacheClient
 {
+    // Shared stripes synchronize clients backed by the same memory cache.
+    private static readonly object[] Gates = Enumerable.Range(0, 256).Select(_ => new object()).ToArray();
+    private static object Gate(string key) => Gates[(int)((uint)key.GetHashCode() % (uint)Gates.Length)];
+    private static object LeaseKey(string key) => (typeof(MemoryCacheClient), key);
+    private static readonly TimeSpan LeaseDuration = TimeSpan.FromSeconds(30);
+
     public Task SetAsync<T>(string key, T value, CacheEntryOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(key);
@@ -20,7 +26,12 @@ public sealed class MemoryCacheClient(IMemoryCache memoryCache) : ICacheClient
             memoryOptions.AbsoluteExpirationRelativeToNow = timeToLive;
         }
 
-        memoryCache.Set(BuildKey(key, options.Region), entry, memoryOptions);
+        var cacheKey = BuildKey(key, options.Region);
+        lock (Gate(cacheKey))
+        {
+            memoryCache.Remove(LeaseKey(cacheKey));
+            memoryCache.Set(cacheKey, entry, memoryOptions);
+        }
         return Task.CompletedTask;
     }
 
@@ -33,22 +44,51 @@ public sealed class MemoryCacheClient(IMemoryCache memoryCache) : ICacheClient
 
     public async Task<T> GetOrCreateAsync<T>(string key, Func<CancellationToken, Task<T>> factory, CacheEntryOptions? options = null, CancellationToken cancellationToken = default)
     {
-        var cached = await GetAsync<T>(key, options?.Region, cancellationToken);
-        if (cached is not null)
+        ArgumentException.ThrowIfNullOrWhiteSpace(key);
+        ArgumentNullException.ThrowIfNull(factory);
+        cancellationToken.ThrowIfCancellationRequested();
+        var cacheKey = BuildKey(key, options?.Region);
+        var lease = Guid.NewGuid();
+        lock (Gate(cacheKey))
         {
-            return cached.Value;
+            if (memoryCache.TryGetValue<CacheItem<T>>(cacheKey, out var cached) && cached is not null)
+                return cached.Value;
+
+            // A newer miss supersedes an older fill. No lock is held during I/O.
+            memoryCache.Set(LeaseKey(cacheKey), lease, LeaseDuration);
         }
 
-        var value = await factory(cancellationToken);
-        await SetAsync(key, value, options, cancellationToken);
-        return value;
+        try
+        {
+            var value = await factory(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (Gate(cacheKey))
+            {
+                if (memoryCache.TryGetValue<Guid>(LeaseKey(cacheKey), out var active) && active == lease)
+                    SetAsync(key, value, options, cancellationToken).GetAwaiter().GetResult();
+            }
+            return value;
+        }
+        finally
+        {
+            lock (Gate(cacheKey))
+            {
+                if (memoryCache.TryGetValue<Guid>(LeaseKey(cacheKey), out var active) && active == lease)
+                    memoryCache.Remove(LeaseKey(cacheKey));
+            }
+        }
     }
 
     public Task<bool> RemoveAsync(string key, string? region = null, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(key);
         cancellationToken.ThrowIfCancellationRequested();
-        memoryCache.Remove(BuildKey(key, region));
+        var cacheKey = BuildKey(key, region);
+        lock (Gate(cacheKey))
+        {
+            memoryCache.Remove(LeaseKey(cacheKey));
+            memoryCache.Remove(cacheKey);
+        }
         return Task.FromResult(true);
     }
 

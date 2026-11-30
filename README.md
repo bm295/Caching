@@ -87,3 +87,7 @@ The project includes NuGet metadata so the generated package can be published to
 ## Precision, recall and F1 learning lab
 
 See [Caching.MetricsLab](samples/Caching.MetricsLab/README.md) for a standalone cache-prefetch classification lab, threshold policies, sample data, and tests.
+
+## Lease-based invalidation (in-process)
+
+MemoryCacheClient automatically issues a 30-second fill lease on a cache miss. RemoveAsync and SetAsync revoke the lease under the same striped lock used for conditional fill. A superseded or expired fill returns its factory result to its original caller but cannot repopulate the cache. This protects against stale reinsertion, not stale responses or database/cache transaction gaps. Call RemoveAsync after committing the source update. Concurrent misses may still invoke multiple factories; this is not single-flight. The guarantee applies to clients sharing one IMemoryCache in one process; distributed HTTP/Redis coordination is not covered.
